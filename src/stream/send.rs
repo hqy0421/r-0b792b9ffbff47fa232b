@@ -186,10 +186,20 @@ impl SendStream {
     }
 
     pub fn reset(&mut self, code: u64) -> Result<u64> {
+        self.check_reset()?;
         let final_size = self.next_offset;
         self.lifecycle.reset_send(code, final_size)?;
         self.buffer.truncate((final_size - self.base_offset) as usize);
         self.retransmit.clear();
+        Ok(final_size)
+    }
+
+    /// Pure counterpart of [`Self::reset`] for transactional datagram
+    /// validation: reports the final size a reset would use without touching
+    /// lifecycle state. The actual reset is replayed at commit time.
+    pub fn check_reset(&self) -> Result<u64> {
+        let final_size = self.next_offset;
+        self.lifecycle.check_reset_send(final_size)?;
         Ok(final_size)
     }
 

@@ -73,6 +73,13 @@ impl LossRecovery {
         Ok(())
     }
 
+    /// Pure structural validation of an ACK frame. Decoupled from
+    /// [`Self::on_ack`] so a transactional receiver can reject a datagram
+    /// during its validation phase without having mutated the loss ledger.
+    pub fn validate_ack(ack: &AckFrame) -> Result<()> {
+        validate_ack_ranges(&ack.ranges)
+    }
+
     pub fn on_ack(
         &mut self,
         ack: &AckFrame,

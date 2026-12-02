@@ -91,6 +91,14 @@ impl StreamLifecycle {
     }
 
     pub fn reset_send(&mut self, code: u64, final_size: u64) -> Result<()> {
+        self.check_reset_send(final_size)?;
+        self.send = DirectionState::Reset { code, final_size };
+        Ok(())
+    }
+
+    /// Pure validation used by transactional receive staging; mirrors the
+    /// checks in [`Self::reset_send`] without mutating the direction.
+    pub fn check_reset_send(&self, final_size: u64) -> Result<()> {
         if let Some(previous) = self.send.final_size() {
             if previous != final_size {
                 return Err(ProtocolError::FinalSizeChanged {
@@ -99,7 +107,6 @@ impl StreamLifecycle {
                 });
             }
         }
-        self.send = DirectionState::Reset { code, final_size };
         Ok(())
     }
 

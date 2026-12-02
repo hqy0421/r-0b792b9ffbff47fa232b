@@ -52,7 +52,26 @@ impl ReceiveCredit {
         frame_end: u64,
         unique_bytes: u64,
     ) -> Result<()> {
-        let stream_maximum = self.stream_mut(stream_id).maximum;
+        self.check_authorization(stream_id, frame_end, unique_bytes)?;
+        self.commit_authorization(stream_id, frame_end, unique_bytes);
+        Ok(())
+    }
+
+    /// Validates a single frame against the credit state without mutating it.
+    /// A whole datagram is checked frame by frame first; only after every
+    /// check succeeds are the matching commits applied, so a rejected frame
+    /// cannot leave earlier frames' credit charged.
+    pub fn check_authorization(
+        &self,
+        stream_id: u64,
+        frame_end: u64,
+        unique_bytes: u64,
+    ) -> Result<()> {
+        let stream_maximum = self
+            .streams
+            .get(&stream_id)
+            .map(|stream| stream.maximum)
+            .unwrap_or(self.stream_window);
         if frame_end > stream_maximum {
             return Err(ProtocolError::FlowControl {
                 scope: "stream receive",
@@ -75,10 +94,25 @@ impl ReceiveCredit {
                 limit: self.connection_maximum,
             });
         }
-        self.connection_unique = attempted;
-        let stream = self.stream_mut(stream_id);
-        stream.highest_offset = stream.highest_offset.max(frame_end);
         Ok(())
+    }
+
+    /// Applies an authorization previously accepted by
+    /// [`Self::check_authorization`]. The running connection counter is
+    /// advanced here so that successive checks within one datagram see the
+    /// cumulative unique-byte charge.
+    pub fn commit_authorization(
+        &mut self,
+        stream_id: u64,
+        frame_end: u64,
+        unique_bytes: u64,
+    ) {
+        self.connection_unique = self
+            .connection_unique
+            .checked_add(unique_bytes)
+            .expect("commit validated by check_authorization");
+        self.stream_mut(stream_id).highest_offset =
+            self.stream_mut(stream_id).highest_offset.max(frame_end);
     }
 
     pub fn on_consumed(&mut self, stream_id: u64, bytes: u64) -> Result<CreditUpdate> {

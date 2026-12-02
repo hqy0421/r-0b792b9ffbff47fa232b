@@ -55,6 +55,14 @@ impl AckState {
         Ok(fresh)
     }
 
+    /// Pure counterpart of [`Self::observe`]: reports whether a packet number
+    /// has already been recorded without mutating the history. The receive
+    /// transaction uses this for the duplicate short-circuit while deferring
+    /// the actual insertion to commit time.
+    pub fn is_observed(&self, packet_number: u64) -> bool {
+        packet_number >= self.retired_before && self.received.contains(packet_number)
+    }
+
     pub fn pending(&self) -> bool {
         self.ack_pending
     }

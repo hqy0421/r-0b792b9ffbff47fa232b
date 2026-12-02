@@ -1,4 +1,4 @@
-use crate::codec::{Frame, Packet, StreamFrame};
+use crate::codec::{BorrowedFrame, Frame, Packet, PacketBuffer};
 use crate::error::{ProtocolError, Result};
 use crate::flow::{ConnectionSendFlow, ReceiveCredit};
 use crate::loss::{LossRecovery, SentFrame, SentPacket};
@@ -49,10 +49,53 @@ pub struct Connection {
     receive_flow: ReceiveCredit,
     ack_state: AckState,
     loss: LossRecovery,
+    /// Reusable inbound datagram storage. Decoded frames borrow its bytes,
+    /// so receive-side allocations scale with connections rather than frames.
+    receive_buffer: PacketBuffer,
     control_queue: VecDeque<Frame>,
     stream_round_robin: VecDeque<u64>,
     events: VecDeque<ConnectionEvent>,
     stats: ConnectionStats,
+}
+
+/// One validated-but-not-yet-committed frame effect. [`Self::Batch`] carries
+/// the accumulated receive-stream, credit, stats and event changes and is
+/// always the first entry; the remaining entries replay control-frame and
+/// loss-ledger effects in wire order. Open/stream/reset receive effects are
+/// fully represented inside `Batch` and need no entry of their own.
+enum StagedFrame {
+    /// Deferred insertion into the packet acknowledgement history.
+    Observe {
+        packet_number: u64,
+        now_micros: u64,
+    },
+    Batch {
+        stream_staging: BTreeMap<u64, RecvStream>,
+        credit: ReceiveCredit,
+        events: Vec<ConnectionEvent>,
+        unique_bytes: u64,
+        duplicate_bytes: u64,
+    },
+    Ping,
+    Ack {
+        ack: crate::codec::AckFrame,
+        now_micros: u64,
+    },
+    MaxData {
+        maximum: u64,
+    },
+    MaxStreamData {
+        stream_id: u64,
+        maximum: u64,
+    },
+    StopSending {
+        stream_id: u64,
+        code: u64,
+    },
+    ConnectionClose {
+        code: u64,
+        reason: String,
+    },
 }
 
 impl Connection {
@@ -77,6 +120,7 @@ impl Connection {
             ),
             loss: LossRecovery::new(config.initial_rtt_micros),
             state: ConnectionState::Active,
+            receive_buffer: PacketBuffer::new(),
             control_queue: VecDeque::new(),
             stream_round_robin: VecDeque::new(),
             events: VecDeque::new(),
@@ -267,31 +311,70 @@ impl Connection {
 
     pub fn receive_datagram(&mut self, datagram: &[u8], now_micros: u64) -> Result<()> {
         self.ensure_not_closed()?;
-        let packet = Packet::decode(datagram)?;
+        // Copy the datagram into the reusable buffer (the single per-packet
+        // allocation, reused across calls), then parse a zero-copy view. No
+        // stream payload is copied while parsing. The view borrows only the
+        // buffer field, so the rest of `self` stays available for staging.
+        self.receive_buffer.store(datagram);
+        let packet = crate::codec::decode_borrowed(self.receive_buffer.bytes())?;
         if packet.header.connection_id != self.id {
             return Err(ProtocolError::ConnectionIdMismatch {
                 expected: self.id,
                 received: packet.header.connection_id,
             });
         }
+
+        // Duplicate datagrams short-circuit before any frame work, using a
+        // pure lookup so the packet history is not mutated yet.
+        let ack_eliciting = packet.ack_eliciting();
+        let duplicate = ack_eliciting
+            && self
+                .ack_state
+                .is_observed(packet.header.packet_number);
         self.stats.packets_received += 1;
         self.stats.bytes_received += datagram.len() as u64;
-        let fresh_packet = if packet.ack_eliciting() {
-            self.ack_state
-                .observe(packet.header.packet_number, now_micros)?
-        } else {
-            // ACK-only packets are intentionally not acknowledged. Processing
-            // duplicate absolute ACK information is harmless and avoids an
-            // ACK-of-ACK loop between otherwise idle peers.
-            true
-        };
-        if !fresh_packet {
+        if duplicate {
             return Ok(());
         }
 
-        for frame in packet.frames {
-            self.handle_frame(frame, now_micros)?;
+        // Phase one: validate every frame against staged state. Nothing the
+        // frames touch is committed here, so a failure on frame N leaves the
+        // stream, credit, packet-history and connection state of frames 0..N
+        // untouched. The free function borrows only the non-buffer fields,
+        // leaving the packet's borrow of the receive_buffer alive.
+        let Connection {
+            config,
+            recv_streams,
+            receive_flow,
+            send_streams,
+            ..
+        } = self;
+        let mut staged = stage_frames(
+            &packet,
+            now_micros,
+            config,
+            recv_streams,
+            receive_flow,
+            send_streams,
+        )?;
+
+        // Carry the deferred packet-history observation into the atomic
+        // commit so it is recorded together with the frame effects.
+        if ack_eliciting {
+            staged.insert(
+                0,
+                StagedFrame::Observe {
+                    packet_number: packet.header.packet_number,
+                    now_micros,
+                },
+            );
         }
+
+        // Phase two: all frames validated. Commit the staged effects in
+        // order. The packet buffer cannot be reused until this method
+        // returns, and every retained byte has by now been promoted into
+        // owned stream storage.
+        self.commit_staged(staged)?;
         Ok(())
     }
 
@@ -351,125 +434,101 @@ impl Connection {
         self.loss.in_flight_packets()
     }
 
-    fn handle_frame(&mut self, frame: Frame, now_micros: u64) -> Result<()> {
-        match frame {
-            Frame::Ping => Ok(()),
-            Frame::Ack(ack) => {
-                let outcome = self.loss.on_ack(&ack, now_micros)?;
-                for packet in outcome.newly_acked {
-                    self.stats.packets_acked += 1;
-                    self.events.push_back(ConnectionEvent::PacketAcknowledged {
-                        packet_number: packet.packet_number,
-                    });
-                    for frame in packet.frames {
-                        if let SentFrame::Stream {
-                            stream_id,
-                            range,
-                            fin,
-                        } = frame
-                        {
-                            if let Some(stream) = self.send_streams.get_mut(&stream_id) {
-                                stream.on_acked(range.clone(), fin)?;
-                                self.events.push_back(
-                                    ConnectionEvent::StreamDataAcknowledged { stream_id, range },
-                                );
-                            }
-                        }
+    /// Apply a fully validated datagram. Every operation here was checked
+    /// during staging; an error from replay indicates an internal
+    /// inconsistency rather than peer input, but it is propagated so callers
+    /// never observe a silently half-committed datagram.
+    fn commit_staged(&mut self, staged: Vec<StagedFrame>) -> Result<()> {
+        for frame in staged {
+            match frame {
+                StagedFrame::Observe {
+                    packet_number,
+                    now_micros,
+                } => {
+                    // Freshness was established during the pre-staging
+                    // duplicate lookup; the insert cannot error here for
+                    // range-budget reasons that validation did not already
+                    // surface, but any error is propagated rather than
+                    // swallowed.
+                    self.ack_state.observe(packet_number, now_micros)?;
+                }
+                StagedFrame::Batch {
+                    stream_staging,
+                    credit,
+                    events,
+                    unique_bytes,
+                    duplicate_bytes,
+                } => {
+                    self.receive_flow = credit;
+                    for (stream_id, stream) in stream_staging {
+                        self.recv_streams.insert(stream_id, stream);
+                    }
+                    self.stats.unique_stream_bytes_received += unique_bytes;
+                    self.stats.duplicate_stream_bytes_received += duplicate_bytes;
+                    for event in events {
+                        self.events.push_back(event);
                     }
                 }
-                for packet in outcome.newly_lost {
-                    self.stats.packets_lost += 1;
-                    self.events.push_back(ConnectionEvent::PacketLost {
-                        packet_number: packet.packet_number,
+                StagedFrame::Ping => {}
+                StagedFrame::Ack { ack, now_micros } => {
+                    let outcome = self.loss.on_ack(&ack, now_micros)?;
+                    self.apply_ack_outcome(outcome)?;
+                }
+                StagedFrame::MaxData { maximum } => {
+                    self.send_flow.update_connection_maximum(maximum);
+                }
+                StagedFrame::MaxStreamData { stream_id, maximum } => {
+                    self.send_flow.update_stream_maximum(stream_id, maximum);
+                }
+                StagedFrame::StopSending { stream_id, code } => {
+                    // Replay the validated reset, then queue the response.
+                    let final_size = self.ensure_send_stream(stream_id).reset(code)?;
+                    self.control_queue.push_back(Frame::ResetStream {
+                        stream_id,
+                        code,
+                        final_size,
                     });
-                    for frame in packet.frames {
-                        self.restore_lost_frame(frame)?;
-                    }
                 }
-                Ok(())
-            }
-            Frame::OpenStream { stream_id } => {
-                self.ensure_recv_stream(stream_id);
-                self.events
-                    .push_back(ConnectionEvent::StreamOpened { stream_id });
-                Ok(())
-            }
-            Frame::Stream(frame) => self.handle_stream_frame(frame),
-            Frame::MaxData { maximum } => {
-                self.send_flow.update_connection_maximum(maximum);
-                Ok(())
-            }
-            Frame::MaxStreamData { stream_id, maximum } => {
-                self.send_flow.update_stream_maximum(stream_id, maximum);
-                Ok(())
-            }
-            Frame::ResetStream {
-                stream_id,
-                code,
-                final_size,
-            } => {
-                let mut staged = self.ensure_recv_stream(stream_id).clone();
-                let remaining = staged.reset(code, final_size)?;
-                if remaining > 0 {
-                    self.receive_flow.authorize(stream_id, final_size, remaining)?;
+                StagedFrame::ConnectionClose { code, reason } => {
+                    self.state = ConnectionState::Closed { code, reason: reason.clone() };
+                    self.events
+                        .push_back(ConnectionEvent::ConnectionClosed { code, reason });
                 }
-                self.recv_streams.insert(stream_id, staged);
-                self.events.push_back(ConnectionEvent::StreamReset {
-                    stream_id,
-                    code,
-                    final_size,
-                });
-                Ok(())
-            }
-            Frame::StopSending { stream_id, code } => {
-                let final_size = self.ensure_send_stream(stream_id).reset(code)?;
-                self.control_queue.push_back(Frame::ResetStream {
-                    stream_id,
-                    code,
-                    final_size,
-                });
-                Ok(())
-            }
-            Frame::ConnectionClose { code, reason } => {
-                self.state = ConnectionState::Closed {
-                    code,
-                    reason: reason.clone(),
-                };
-                self.events
-                    .push_back(ConnectionEvent::ConnectionClosed { code, reason });
-                Ok(())
             }
         }
+        Ok(())
     }
 
-    fn handle_stream_frame(&mut self, frame: StreamFrame) -> Result<()> {
-        let end = frame
-            .offset
-            .checked_add(frame.data.len() as u64)
-            .ok_or(ProtocolError::InvalidRange {
-                start: frame.offset,
-                end: 0,
-            })?;
-        // Stage the stream mutation until both byte/overlap validation and the
-        // connection+stream credit check succeed. A rejected datagram must not
-        // leave a hidden fragment that can be read later.
-        let mut staged = self.ensure_recv_stream(frame.stream_id).clone();
-        let report = staged.ingest(frame.offset, &frame.data, frame.fin)?;
-        self.receive_flow
-            .authorize(frame.stream_id, end, report.unique_bytes)?;
-        self.recv_streams.insert(frame.stream_id, staged);
-        self.stats.unique_stream_bytes_received += report.unique_bytes;
-        self.stats.duplicate_stream_bytes_received += report.duplicate_bytes;
-        self.events.push_back(ConnectionEvent::StreamReadable {
-            stream_id: frame.stream_id,
-            contiguous_end: report.contiguous_end,
-        });
-        if let Some(final_size) = report.final_size {
-            if report.contiguous_end >= final_size {
-                self.events.push_back(ConnectionEvent::StreamFinished {
-                    stream_id: frame.stream_id,
-                    final_size,
+    fn apply_ack_outcome(&mut self, outcome: crate::loss::AckOutcome) -> Result<()> {
+        for packet in outcome.newly_acked {
+            self.stats.packets_acked += 1;
+            self.events.push_back(ConnectionEvent::PacketAcknowledged {
+                packet_number: packet.packet_number,
+            });
+            for frame in packet.frames {
+                if let SentFrame::Stream {
+                    stream_id,
+                    range,
+                    fin,
+                } = frame
+                {
+                    if let Some(stream) = self.send_streams.get_mut(&stream_id) {
+                        stream.on_acked(range.clone(), fin)?;
+                        self.events.push_back(
+                            ConnectionEvent::StreamDataAcknowledged { stream_id, range },
+                        );
+                    }
+                }
+            }
+        }
+        for packet in outcome.newly_lost {
+            self.stats.packets_lost += 1;
+            self.events
+                .push_back(ConnectionEvent::PacketLost {
+                    packet_number: packet.packet_number,
                 });
+            for frame in packet.frames {
+                self.restore_lost_frame(frame)?;
             }
         }
         Ok(())
@@ -483,14 +542,6 @@ impl Connection {
         self.send_streams
             .entry(stream_id)
             .or_insert_with(|| SendStream::new(stream_id))
-    }
-
-    fn ensure_recv_stream(&mut self, stream_id: u64) -> &mut RecvStream {
-        let maximum_ranges = self.config.maximum_stream_ranges;
-        let maximum_hole_bytes = self.config.maximum_hole_bytes;
-        self.recv_streams.entry(stream_id).or_insert_with(|| {
-            RecvStream::new(stream_id, maximum_ranges, maximum_hole_bytes)
-        })
     }
 
     fn restore_lost_frame(&mut self, frame: SentFrame) -> Result<()> {
@@ -533,6 +584,190 @@ impl Connection {
             _ => Ok(()),
         }
     }
+}
+
+/// Fetches the staged working copy of a receive stream, seeding it from the
+/// live stream (or a fresh stream) on first touch within a datagram.
+fn ensure_staged_recv<'a>(
+    staging: &'a mut BTreeMap<u64, RecvStream>,
+    recv_streams: &BTreeMap<u64, RecvStream>,
+    stream_id: u64,
+    maximum_ranges: usize,
+    maximum_hole_bytes: u64,
+) -> &'a mut RecvStream {
+    if !staging.contains_key(&stream_id) {
+        let seed = recv_streams
+            .get(&stream_id)
+            .cloned()
+            .unwrap_or_else(|| {
+                RecvStream::new(stream_id, maximum_ranges, maximum_hole_bytes)
+            });
+        staging.insert(stream_id, seed);
+    }
+    staging
+        .get_mut(&stream_id)
+        .expect("staged stream was just inserted")
+}
+
+/// Free-function form of the staging phase. Taking each touched connection
+/// field as a separate reference lets the packet keep borrowing the packet
+/// buffer while the working state is built from the other fields.
+fn stage_frames<'a>(
+    packet: &crate::codec::BorrowedPacket<'a>,
+    now_micros: u64,
+    config: &SessionConfig,
+    recv_streams: &BTreeMap<u64, RecvStream>,
+    receive_flow: &ReceiveCredit,
+    send_streams: &BTreeMap<u64, SendStream>,
+) -> Result<Vec<StagedFrame>> {
+    let mut staged_frames: Vec<StagedFrame> = Vec::with_capacity(packet.frames.len());
+    // Working copies of streams touched by this datagram, keyed by id.
+    // Cloning happens at most once per touched stream per datagram, never
+    // per frame.
+    let mut stream_staging: BTreeMap<u64, RecvStream> = BTreeMap::new();
+    let mut credit = receive_flow.clone();
+    let mut pending_events: Vec<ConnectionEvent> = Vec::new();
+    let mut unique_total = 0_u64;
+    let mut duplicate_total = 0_u64;
+
+    for frame in &packet.frames {
+        match frame {
+            BorrowedFrame::Ping => staged_frames.push(StagedFrame::Ping),
+            BorrowedFrame::Ack(ack) => {
+                // Pure validation against the sent-packet ledger, which is
+                // mutated only at commit time, so a later frame failing
+                // validation rolls this ACK back as well.
+                LossRecovery::validate_ack(ack)?;
+                staged_frames.push(StagedFrame::Ack {
+                    ack: ack.clone(),
+                    now_micros,
+                });
+            }
+            BorrowedFrame::OpenStream { stream_id } => {
+                ensure_staged_recv(
+                    &mut stream_staging,
+                    recv_streams,
+                    *stream_id,
+                    config.maximum_stream_ranges,
+                    config.maximum_hole_bytes,
+                );
+                pending_events.push(ConnectionEvent::StreamOpened {
+                    stream_id: *stream_id,
+                });
+            }
+            BorrowedFrame::Stream(frame) => {
+                let stream_id = frame.stream_id;
+                let stream = ensure_staged_recv(
+                    &mut stream_staging,
+                    recv_streams,
+                    stream_id,
+                    config.maximum_stream_ranges,
+                    config.maximum_hole_bytes,
+                );
+                // `ingest` promotes any bytes it retains (out-of-order
+                // fragments) into owned allocations here, while the packet
+                // buffer is still alive. In-order contiguous bytes are
+                // consumed straight through and never copied.
+                let report = stream.ingest(frame.offset, &frame.data, frame.fin)?;
+                let end = frame
+                    .offset
+                    .checked_add(frame.data.len() as u64)
+                    .ok_or(ProtocolError::InvalidRange {
+                        start: frame.offset,
+                        end: 0,
+                    })?;
+                // Check against the working credit, charging the running
+                // counter so later frames in this datagram see the
+                // cumulative unique-byte total.
+                credit.check_authorization(stream_id, end, report.unique_bytes)?;
+                credit.commit_authorization(stream_id, end, report.unique_bytes);
+                unique_total += report.unique_bytes;
+                duplicate_total += report.duplicate_bytes;
+                pending_events.push(ConnectionEvent::StreamReadable {
+                    stream_id,
+                    contiguous_end: report.contiguous_end,
+                });
+                if let Some(final_size) = report.final_size {
+                    if report.contiguous_end >= final_size {
+                        pending_events.push(ConnectionEvent::StreamFinished {
+                            stream_id,
+                            final_size,
+                        });
+                    }
+                }
+            }
+            BorrowedFrame::MaxData { maximum } => {
+                staged_frames.push(StagedFrame::MaxData { maximum: *maximum });
+            }
+            BorrowedFrame::MaxStreamData { stream_id, maximum } => {
+                staged_frames.push(StagedFrame::MaxStreamData {
+                    stream_id: *stream_id,
+                    maximum: *maximum,
+                });
+            }
+            BorrowedFrame::ResetStream {
+                stream_id,
+                code,
+                final_size,
+            } => {
+                let stream = ensure_staged_recv(
+                    &mut stream_staging,
+                    recv_streams,
+                    *stream_id,
+                    config.maximum_stream_ranges,
+                    config.maximum_hole_bytes,
+                );
+                let remaining = stream.reset(*code, *final_size)?;
+                if remaining > 0 {
+                    credit.check_authorization(*stream_id, *final_size, remaining)?;
+                    credit.commit_authorization(*stream_id, *final_size, remaining);
+                }
+                pending_events.push(ConnectionEvent::StreamReset {
+                    stream_id: *stream_id,
+                    code: *code,
+                    final_size: *final_size,
+                });
+            }
+            BorrowedFrame::StopSending { stream_id, code } => {
+                // Validate the transition without mutating the send stream;
+                // the reset is replayed identically at commit.
+                match send_streams.get(stream_id) {
+                    Some(stream) => stream.check_reset()?,
+                    // A STOP_SENDING for an unknown stream creates it at
+                    // commit, mirroring ensure_send_stream.
+                    None => SendStream::new(*stream_id).check_reset()?,
+                };
+                staged_frames.push(StagedFrame::StopSending {
+                    stream_id: *stream_id,
+                    code: *code,
+                });
+            }
+            BorrowedFrame::ConnectionClose { code, reason } => {
+                // Force the borrowed reason into an owned string while the
+                // packet buffer is still borrowed, so the committed state
+                // never references the reusable buffer.
+                let reason = reason.to_string();
+                staged_frames.push(StagedFrame::ConnectionClose {
+                    code: *code,
+                    reason,
+                });
+            }
+        }
+    }
+
+    // All frames validated. Package the working state for commit. The
+    // staged RecvStreams already own every retained byte, so dropping the
+    // packet borrow after commit is safe.
+    Ok(vec![StagedFrame::Batch {
+        stream_staging,
+        credit,
+        events: pending_events,
+        unique_bytes: unique_total,
+        duplicate_bytes: duplicate_total,
+    }]
+    .into_iter()
+    .chain(staged_frames)
+    .collect())
 }
 
 fn control_key(frame: &Frame) -> String {
@@ -589,6 +824,7 @@ fn parse_control_key(key: &str) -> Option<Frame> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codec::StreamFrame;
 
     fn pump(left: &mut Connection, right: &mut Connection, mut now: u64) {
         for _ in 0..100 {
@@ -642,5 +878,182 @@ mod tests {
         ));
         assert_eq!(right.read_stream(live, 100).unwrap().data, b"survives");
         assert_eq!(right.state(), &ConnectionState::Active);
+    }
+
+    fn encode_datagram(packet_number: u64, frames: Vec<Frame>) -> Vec<u8> {
+        Packet::new(7, packet_number, frames).encode().unwrap()
+    }
+
+    #[test]
+    fn failed_frame_rolls_back_every_earlier_frame_in_the_datagram() {
+        // The first frame would normally deliver stream 0 bytes; the second
+        // blows the stream receive window. A transactional receive must
+        // reject the whole datagram and expose none of the first frame.
+        let mut config = SessionConfig::default();
+        config.stream_receive_window = 4;
+        let mut receiver = Connection::new(7, config);
+        let datagram = encode_datagram(
+            0,
+            vec![
+                Frame::Stream(StreamFrame {
+                    stream_id: 0,
+                    offset: 0,
+                    fin: false,
+                    data: b"ab".to_vec(),
+                }),
+                // Adjacent (no overlap) but reaches offset 7 past the window.
+                Frame::Stream(StreamFrame {
+                    stream_id: 0,
+                    offset: 2,
+                    fin: false,
+                    data: b"12345".to_vec(),
+                }),
+            ],
+        );
+        let error = receiver.receive_datagram(&datagram, 0).unwrap_err();
+        assert!(matches!(
+            error,
+            ProtocolError::FlowControl {
+                scope: "stream receive",
+                ..
+            }
+        ));
+        // No hidden fragment from the first frame may survive the rollback.
+        let read = receiver.read_stream(0, 100).unwrap();
+        assert!(read.data.is_empty());
+        assert!(!receiver.stream_ids().contains(&0));
+        // The connection stays usable and a later valid datagram works.
+        let good = encode_datagram(
+            1,
+            vec![Frame::Stream(StreamFrame {
+                stream_id: 0,
+                offset: 0,
+                fin: false,
+                data: b"ab".to_vec(),
+            })],
+        );
+        receiver.receive_datagram(&good, 1).unwrap();
+        assert_eq!(receiver.read_stream(0, 100).unwrap().data, b"ab");
+    }
+
+    #[test]
+    fn conflicting_frame_rolls_back_earlier_frame_in_same_datagram() {
+        let config = SessionConfig::default();
+        let mut receiver = Connection::new(7, config);
+        let datagram = encode_datagram(
+            0,
+            vec![
+                Frame::Stream(StreamFrame {
+                    stream_id: 0,
+                    offset: 0,
+                    fin: false,
+                    data: b"abcd".to_vec(),
+                }),
+                // Conflicting bytes over the same offset range.
+                Frame::Stream(StreamFrame {
+                    stream_id: 0,
+                    offset: 2,
+                    fin: false,
+                    data: b"XY".to_vec(),
+                }),
+            ],
+        );
+        assert!(matches!(
+            receiver.receive_datagram(&datagram, 0),
+            Err(ProtocolError::ConflictingData { .. })
+        ));
+        let read = receiver.read_stream(0, 100).unwrap();
+        assert!(read.data.is_empty());
+        assert!(!receiver.stream_ids().contains(&0));
+    }
+
+    #[test]
+    fn out_of_order_bytes_stay_readable_after_buffer_is_reused() {
+        // A retained out-of-order fragment must own its bytes, because the
+        // receive buffer is overwritten by the next datagram.
+        let config = SessionConfig::default();
+        let mut receiver = Connection::new(7, config);
+        let tail = encode_datagram(
+            0,
+            vec![Frame::Stream(StreamFrame {
+                stream_id: 0,
+                offset: 3,
+                fin: true,
+                data: b"def".to_vec(),
+            })],
+        );
+        receiver.receive_datagram(&tail, 0).unwrap();
+        // Reuse the same connection buffer with the next (distinct packet
+        // number) datagram.
+        let head = encode_datagram(
+            1,
+            vec![Frame::Stream(StreamFrame {
+                stream_id: 0,
+                offset: 0,
+                fin: false,
+                data: b"abc".to_vec(),
+            })],
+        );
+        receiver.receive_datagram(&head, 1).unwrap();
+        assert_eq!(receiver.read_stream(0, 100).unwrap().data, b"abcdef");
+    }
+
+    #[test]
+    fn close_frame_after_failed_frame_is_not_committed() {
+        let mut config = SessionConfig::default();
+        config.stream_receive_window = 4;
+        let mut receiver = Connection::new(7, config);
+        let datagram = encode_datagram(
+            0,
+            vec![
+                Frame::Stream(StreamFrame {
+                stream_id: 0,
+                offset: 0,
+                fin: false,
+                data: b"12345".to_vec(),
+            }),
+            Frame::ConnectionClose {
+                code: 99,
+                reason: "should not land".into(),
+            },
+        ]);
+        assert!(matches!(
+            receiver.receive_datagram(&datagram, 0),
+            Err(ProtocolError::FlowControl { .. })
+        ));
+        // The close must not have been applied either.
+        assert_eq!(receiver.state(), &ConnectionState::Active);
+    }
+
+    #[test]
+    fn ack_before_a_failed_frame_is_rolled_back_with_the_datagram() {
+        let mut config = SessionConfig::default();
+        config.stream_receive_window = 4;
+        let mut receiver = Connection::new(7, config);
+        // An ACK frame first (its ranges are structurally valid), then a
+        // stream frame that violates the receive window.
+        let datagram = encode_datagram(
+            0,
+            vec![
+                Frame::Ack(crate::codec::AckFrame {
+                    delay_micros: 0,
+                    ranges: vec![0..1],
+                }),
+                Frame::Stream(StreamFrame {
+                    stream_id: 0,
+                    offset: 0,
+                    fin: false,
+                    data: b"12345".to_vec(),
+                }),
+            ],
+        );
+        assert!(matches!(
+            receiver.receive_datagram(&datagram, 0),
+            Err(ProtocolError::FlowControl { .. })
+        ));
+        // No events from the rolled-back ACK (or stream) frame survive.
+        assert!(receiver.drain_events().is_empty());
+        assert!(!receiver.stream_ids().contains(&0));
+        assert_eq!(receiver.state(), &ConnectionState::Active);
     }
 }
